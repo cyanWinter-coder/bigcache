@@ -50,7 +50,7 @@ func (e EntryInfo) Value() []byte {
 // EntryInfoIterator allows to iterate over entries in the cache
 type EntryInfoIterator struct {
 	mutex            sync.Mutex
-	cache            *BigCache
+	gen              *cacheGeneration
 	currentShard     int
 	currentIndex     int
 	currentEntryInfo EntryInfo
@@ -78,8 +78,8 @@ func (it *EntryInfoIterator) SetNext() bool {
 		return true
 	}
 
-	for i := it.currentShard + 1; i < it.cache.config.Shards; i++ {
-		it.elements, it.elementsCount = it.cache.shards[i].copyHashedKeys()
+	for i := it.currentShard + 1; i < it.gen.config.Shards; i++ {
+		it.elements, it.elementsCount = it.gen.shards[i].copyHashedKeys()
 
 		// Non empty shard - stick with it
 		if it.elementsCount > 0 {
@@ -102,7 +102,7 @@ func (it *EntryInfoIterator) SetNext() bool {
 
 func (it *EntryInfoIterator) setCurrentEntry() bool {
 	var entryNotFound = false
-	entry, err := it.cache.shards[it.currentShard].getEntry(it.elements[it.currentIndex])
+	entry, err := it.gen.shards[it.currentShard].getEntry(it.elements[it.currentIndex])
 
 	if err == ErrEntryNotFound {
 		it.currentEntryInfo = emptyEntryInfo
@@ -124,11 +124,11 @@ func (it *EntryInfoIterator) setCurrentEntry() bool {
 	return entryNotFound
 }
 
-func newIterator(cache *BigCache) *EntryInfoIterator {
-	elements, count := cache.shards[0].copyHashedKeys()
+func newIterator(gen *cacheGeneration) *EntryInfoIterator {
+	elements, count := gen.shards[0].copyHashedKeys()
 
 	return &EntryInfoIterator{
-		cache:         cache,
+		gen:           gen,
 		currentShard:  0,
 		currentIndex:  -1,
 		elements:      elements,

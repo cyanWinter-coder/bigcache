@@ -104,9 +104,10 @@ func TestEntriesIteratorWithConcurrentUpdate(t *testing.T) {
 	}
 
 	// Quite ugly but works
-	for i := 0; i < cache.config.Shards; i++ {
-		if oldestEntry, err := getOldestEntry(cache.shards[i]); err == nil {
-			cache.onEvict(oldestEntry, 10, cache.shards[i].removeOldestEntry)
+	gen := cache.snapshot()
+	for i := 0; i < gen.config.Shards; i++ {
+		if oldestEntry, err := getOldestEntry(gen.shards[i]); err == nil {
+			gen.onEvict(oldestEntry, 10, gen.shards[i].removeOldestEntry)
 		}
 	}
 

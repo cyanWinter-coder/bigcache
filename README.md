@@ -97,6 +97,36 @@ if entry, err := cache.Get("my-unique-key"); err == nil {
 
 2. `CleanWindow` is a time. After that time, all the dead entries will be deleted, but not the entries that still have life.
 
+### Reloading configuration
+
+A running cache can switch to a new configuration with `Reload`:
+
+```go
+err := cache.Reload(ctx, newConfig)
+```
+
+The swap is managed as a sequence of cleanup *generations*:
+
+1. The new configuration is validated and all of its shards are pre-allocated
+   before the running instance is touched. If anything fails, the previous
+   instance keeps serving traffic and the error is returned.
+2. On commit, a new cleanup generation starts and the previous generation's
+   cleanup loop is stopped and joined. A late cleanup tick from the old
+   generation only exits — it can never invoke an `OnRemove*` callback against
+   the new configuration.
+3. Each read or write is pinned to exactly one generation for its whole
+   duration, so a key is always served by one instance and is never written
+   twice across a reload.
+4. Reloading a configuration with identical value parameters is a no-op;
+   consecutive reloads are serialized and leave only the latest valid
+   configuration active.
+5. `Reload` returns `ErrCacheClosed` once `Close` has been called. `Close`
+   waits for an in-flight reload to commit or roll back within a fixed bound,
+   then stops the active generation's cleanup loop.
+
+Note that a reload replaces the shards, so entries stored under the old
+configuration are not carried over to the new generation.
+
 ## [Benchmarks](https://github.com/allegro/bigcache-bench)
 
 Three caches were compared: bigcache, [freecache](https://github.com/coocood/freecache) and map.
