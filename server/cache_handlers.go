@@ -1,7 +1,6 @@
 package main
 
 import (
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -28,7 +27,31 @@ func cacheClearHandler() http.Handler {
 	})
 }
 
+// admit registers a request with the lifecycle gate. On failure it writes the
+// appropriate response and returns false; callers must do nothing further.
+func admit(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	end, err := lifecycle.begin(r.Context())
+	if err != nil {
+		writeLifecycleError(w, err)
+		return nil, false
+	}
+	return end, true
+}
+
 func clearCache(w http.ResponseWriter, r *http.Request) {
+	end, ok := admit(w, r)
+	if !ok {
+		return
+	}
+	defer end()
+
+	unlock, err := lifecycle.lockAll(r.Context())
+	if err != nil {
+		writeLifecycleError(w, err)
+		return
+	}
+	defer unlock()
+
 	if err := cache.Reset(); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		log.Printf("internal cache error: %s", err)
@@ -40,6 +63,12 @@ func clearCache(w http.ResponseWriter, r *http.Request) {
 
 // handles get requests.
 func getCacheHandler(w http.ResponseWriter, r *http.Request) {
+	end, ok := admit(w, r)
+	if !ok {
+		return
+	}
+	defer end()
+
 	target := r.URL.Path[len(cachePath):]
 	if target == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -63,6 +92,12 @@ func getCacheHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func putCacheHandler(w http.ResponseWriter, r *http.Request) {
+	end, ok := admit(w, r)
+	if !ok {
+		return
+	}
+	defer end()
+
 	target := r.URL.Path[len(cachePath):]
 	if target == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -71,8 +106,29 @@ func putCacheHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entry, err := io.ReadAll(r.Body)
+	// Serialise with other writes to the same key. The lock is cancellable,
+	// so a client disconnect before the write starts skips it entirely.
+	unlock, err := lifecycle.lockKey(r.Context(), target)
 	if err != nil {
+		writeLifecycleError(w, err)
+		return
+	}
+	defer unlock()
+
+	// Re-check after acquiring the lock: shutdown may have begun while queued.
+	if err := r.Context().Err(); err != nil {
+		writeLifecycleError(w, err)
+		return
+	}
+
+	entry, err := readBody(r)
+	if err != nil {
+		// A client that disconnects mid-upload has already gone; surface that
+		// distinctly from an internal failure. Either way the write is skipped.
+		if isRequestGone(r.Context()) {
+			writeLifecycleError(w, r.Context().Err())
+			return
+		}
 		log.Print(err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -89,9 +145,33 @@ func putCacheHandler(w http.ResponseWriter, r *http.Request) {
 
 // delete cache objects.
 func deleteCacheHandler(w http.ResponseWriter, r *http.Request) {
+	end, ok := admit(w, r)
+	if !ok {
+		return
+	}
+	defer end()
+
 	target := r.URL.Path[len(cachePath):]
+
+	// Take the same per-key stripe as PUT so deletes and writes to one key
+	// are applied strictly in request arrival order.
+	unlock, err := lifecycle.lockKey(r.Context(), target)
+	if err != nil {
+		writeLifecycleError(w, err)
+		return
+	}
+	defer unlock()
+
+	if err := r.Context().Err(); err != nil {
+		writeLifecycleError(w, err)
+		return
+	}
+
 	if err := cache.Delete(target); err != nil {
 		if strings.Contains((err).Error(), "not found") {
+			// Deleting an absent key leaves the cache in the same state as
+			// deleting it, so the operation is idempotent: report the same
+			// 404 the cache has always returned for a missing key.
 			w.WriteHeader(http.StatusNotFound)
 			log.Printf("%s not found.", target)
 			return

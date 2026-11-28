@@ -20,6 +20,12 @@ func statsIndexHandler() http.Handler {
 
 // returns the cache's statistics.
 func getCacheStatsHandler(w http.ResponseWriter, r *http.Request) {
+	end, ok := admit(w, r)
+	if !ok {
+		return
+	}
+	defer end()
+
 	target, err := json.Marshal(cache.Stats())
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
