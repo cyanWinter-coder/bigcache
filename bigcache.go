@@ -254,7 +254,11 @@ func (c *BigCache) Iterator() *EntryInfoIterator {
 }
 
 func (c *BigCache) onEvict(oldestEntry []byte, currentTimestamp uint64, evict func(reason RemoveReason) error) bool {
-	oldestTimestamp := readTimestampFromEntry(oldestEntry)
+	oldestTimestamp, ok := readTimestampFromEntry(oldestEntry)
+	if !ok {
+		// Undecodable payload: never evict based on a guessed timestamp.
+		return false
+	}
 	if currentTimestamp < oldestTimestamp {
 		return false
 	}
@@ -276,12 +280,14 @@ func (c *BigCache) getShard(hashedKey uint64) (shard *cacheShard) {
 }
 
 func (c *BigCache) providedOnRemove(wrappedEntry []byte, reason RemoveReason) {
-	c.config.OnRemove(readKeyFromEntry(wrappedEntry), readEntry(wrappedEntry))
+	key, entry := decodeForRemoveCallback(wrappedEntry)
+	c.config.OnRemove(key, entry)
 }
 
 func (c *BigCache) providedOnRemoveWithReason(wrappedEntry []byte, reason RemoveReason) {
 	if c.config.onRemoveFilter == 0 || (1<<uint(reason))&c.config.onRemoveFilter > 0 {
-		c.config.OnRemoveWithReason(readKeyFromEntry(wrappedEntry), readEntry(wrappedEntry), reason)
+		key, entry := decodeForRemoveCallback(wrappedEntry)
+		c.config.OnRemoveWithReason(key, entry, reason)
 	}
 }
 
@@ -289,9 +295,20 @@ func (c *BigCache) notProvidedOnRemove(wrappedEntry []byte, reason RemoveReason)
 }
 
 func (c *BigCache) providedOnRemoveWithMetadata(wrappedEntry []byte, reason RemoveReason) {
-	key := readKeyFromEntry(wrappedEntry)
+	key, entry := decodeForRemoveCallback(wrappedEntry)
 
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
-	c.config.OnRemoveWithMetadata(key, readEntry(wrappedEntry), shard.getKeyMetadata(hashedKey))
+	c.config.OnRemoveWithMetadata(key, entry, shard.getKeyMetadata(hashedKey))
+}
+
+// decodeForRemoveCallback extracts key and value for removal callbacks. It
+// never returns queue-backed memory and degrades to empty values instead of
+// panicking when the evicted payload cannot be decoded (tombstones/corruption).
+func decodeForRemoveCallback(wrappedEntry []byte) (string, []byte) {
+	parsed, err := parseEntry(wrappedEntry)
+	if err != nil {
+		return "", nil
+	}
+	return parsed.key, parsed.value
 }

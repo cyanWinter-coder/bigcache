@@ -552,7 +552,10 @@ func TestCacheCapacity(t *testing.T) {
 
 	// then
 	assertEqual(t, keys, cache.Len())
-	assertEqual(t, 40960, cache.Capacity())
+	// The versioned entry format adds a 10-byte magic/version/checksum prefix,
+	// so shard queues grow one doubling beyond the legacy 40960 bytes while
+	// still holding the same number of entries.
+	assertEqual(t, 81920, cache.Capacity())
 }
 
 func TestCacheInitialCapacity(t *testing.T) {

@@ -17,10 +17,13 @@ func TestEncodeDecode(t *testing.T) {
 	wrapped := wrapEntry(now, hash, key, data, &buffer)
 
 	// then
-	assertEqual(t, key, readKeyFromEntry(wrapped))
-	assertEqual(t, hash, readHashFromEntry(wrapped))
-	assertEqual(t, now, readTimestampFromEntry(wrapped))
-	assertEqual(t, data, readEntry(wrapped))
+	parsed, err := parseEntry(wrapped)
+	noError(t, err)
+	assertEqual(t, key, parsed.key)
+	assertEqual(t, hash, parsed.hash)
+	assertEqual(t, now, parsed.timestamp)
+	assertEqual(t, data, parsed.value)
+	assertEqual(t, entryVersionV1, wrapped[versionOffset])
 	assertEqual(t, 100, len(buffer))
 }
 
@@ -36,9 +39,11 @@ func TestAllocateBiggerBuffer(t *testing.T) {
 	wrapped := wrapEntry(now, hash, key, data, &buffer)
 
 	// then
-	assertEqual(t, key, readKeyFromEntry(wrapped))
-	assertEqual(t, hash, readHashFromEntry(wrapped))
-	assertEqual(t, now, readTimestampFromEntry(wrapped))
-	assertEqual(t, data, readEntry(wrapped))
-	assertEqual(t, 2+headersSizeInBytes, len(buffer))
+	parsed, err := parseEntry(wrapped)
+	noError(t, err)
+	assertEqual(t, key, parsed.key)
+	assertEqual(t, hash, parsed.hash)
+	assertEqual(t, now, parsed.timestamp)
+	assertEqual(t, data, parsed.value)
+	assertEqual(t, headersSizeInBytes+2, len(buffer))
 }

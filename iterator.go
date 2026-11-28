@@ -111,13 +111,19 @@ func (it *EntryInfoIterator) setCurrentEntry() bool {
 		it.currentEntryInfo = EntryInfo{
 			err: err,
 		}
+	} else if parsed, perr := parseEntry(entry); perr != nil {
+		// Corrupt payloads are removed from the accessible view and skipped;
+		// the iterator never surfaces undecodable entries to callers.
+		it.cache.shards[it.currentShard].quarantine(it.elements[it.currentIndex])
+		it.currentEntryInfo = emptyEntryInfo
+		entryNotFound = true
 	} else {
 		it.currentEntryInfo = EntryInfo{
-			timestamp: readTimestampFromEntry(entry),
-			hash:      readHashFromEntry(entry),
-			key:       readKeyFromEntry(entry),
-			value:     readEntry(entry),
-			err:       err,
+			timestamp: parsed.timestamp,
+			hash:      parsed.hash,
+			key:       parsed.key,
+			value:     parsed.value,
+			err:       nil,
 		}
 	}
 

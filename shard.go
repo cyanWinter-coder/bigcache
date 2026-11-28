@@ -38,27 +38,34 @@ func (s *cacheShard) getWithInfo(key string, hashedKey uint64) (entry []byte, re
 	}
 	currentTime := uint64(s.clock.Epoch())
 	s.lock.RLock()
-	wrappedEntry, err := s.getWrappedEntry(hashedKey)
+	wrappedEntry, _, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		s.lock.RUnlock()
 		return nil, resp, err
 	}
-	if entryKey := readKeyFromEntry(wrappedEntry); key != entryKey {
+	parsed, perr := parseEntry(wrappedEntry)
+	if perr != nil {
+		s.lock.RUnlock()
+		s.quarantine(hashedKey)
+		s.logCorruptEntry(hashedKey, perr)
+		s.miss()
+		return nil, resp, ErrEntryNotFound
+	}
+	if key != parsed.key {
 		s.lock.RUnlock()
 		s.collision()
 		if s.isVerbose {
-			s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, entryKey, hashedKey)
+			s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, parsed.key, hashedKey)
 		}
 		return nil, resp, ErrEntryNotFound
 	}
 
-	entry = readEntry(wrappedEntry)
-	if s.isExpired(wrappedEntry, currentTime) {
+	if s.isExpired(parsed.timestamp, currentTime) {
 		resp.EntryStatus = Expired
 	}
 	s.lock.RUnlock()
 	s.hit(hashedKey)
-	return entry, resp, nil
+	return parsed.value, resp, nil
 }
 
 func (s *cacheShard) get(key string, hashedKey uint64) ([]byte, error) {
@@ -66,45 +73,53 @@ func (s *cacheShard) get(key string, hashedKey uint64) ([]byte, error) {
 		return nil, ErrEntryNotFound
 	}
 	s.lock.RLock()
-	wrappedEntry, err := s.getWrappedEntry(hashedKey)
+	wrappedEntry, _, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		s.lock.RUnlock()
 		return nil, err
 	}
-	if entryKey := readKeyFromEntry(wrappedEntry); key != entryKey {
+	parsed, perr := parseEntry(wrappedEntry)
+	if perr != nil {
+		s.lock.RUnlock()
+		s.quarantine(hashedKey)
+		s.logCorruptEntry(hashedKey, perr)
+		s.miss()
+		return nil, ErrEntryNotFound
+	}
+	if key != parsed.key {
 		s.lock.RUnlock()
 		s.collision()
 		if s.isVerbose {
-			s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, entryKey, hashedKey)
+			s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, parsed.key, hashedKey)
 		}
 		return nil, ErrEntryNotFound
 	}
-	entry := readEntry(wrappedEntry)
 	s.lock.RUnlock()
 	s.hit(hashedKey)
 
-	return entry, nil
+	return parsed.value, nil
 }
 
-func (s *cacheShard) getWrappedEntry(hashedKey uint64) ([]byte, error) {
+// getWrappedEntry returns the raw stored entry and its queue index for the key.
+func (s *cacheShard) getWrappedEntry(hashedKey uint64) ([]byte, int, error) {
 	itemIndex := s.hashmap[hashedKey]
 
 	if itemIndex == 0 {
 		s.miss()
-		return nil, ErrEntryNotFound
+		return nil, 0, ErrEntryNotFound
 	}
 
 	wrappedEntry, err := s.entries.Get(int(itemIndex))
 	if err != nil {
 		s.miss()
-		return nil, err
+		return nil, 0, err
 	}
 
-	return wrappedEntry, err
+	return wrappedEntry, int(itemIndex), err
 }
 
 func (s *cacheShard) getValidWrapEntry(key string, hashedKey uint64) ([]byte, error) {
-	wrappedEntry, err := s.getWrappedEntry(hashedKey)
+	wrappedEntry, _, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +127,9 @@ func (s *cacheShard) getValidWrapEntry(key string, hashedKey uint64) ([]byte, er
 	if !compareKeyFromEntry(wrappedEntry, key) {
 		s.collision()
 		if s.isVerbose {
-			s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, readKeyFromEntry(wrappedEntry), hashedKey)
+			if parsed, perr := parseEntry(wrappedEntry); perr == nil {
+				s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, parsed.key, hashedKey)
+			}
 		}
 
 		return nil, ErrEntryNotFound
@@ -120,6 +137,42 @@ func (s *cacheShard) getValidWrapEntry(key string, hashedKey uint64) ([]byte, er
 	s.hitWithoutLock(hashedKey)
 
 	return wrappedEntry, nil
+}
+
+// quarantine removes an entry that can no longer be decoded from the accessible
+// hashmap view. The raw bytes stay in the FIFO queue until they age out
+// naturally; no OnRemove callback is fired because there is no valid key or
+// value to hand to it. The re-check under the write lock makes the operation
+// safe against a concurrent Set that may have replaced the entry.
+func (s *cacheShard) quarantine(hashedKey uint64) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.quarantineWithoutLock(hashedKey)
+}
+
+func (s *cacheShard) quarantineWithoutLock(hashedKey uint64) {
+	itemIndex := s.hashmap[hashedKey]
+	if itemIndex == 0 {
+		return
+	}
+	wrappedEntry, err := s.entries.Get(int(itemIndex))
+	if err != nil {
+		return
+	}
+	if _, perr := parseEntry(wrappedEntry); perr == nil {
+		// A concurrent writer already replaced the corrupt entry; leave it alone.
+		return
+	}
+	delete(s.hashmap, hashedKey)
+	if s.statsEnabled {
+		delete(s.hashmapStats, hashedKey)
+	}
+}
+
+func (s *cacheShard) logCorruptEntry(hashedKey uint64, cause error) {
+	if s.isVerbose {
+		s.logger.Printf("Quarantined corrupt entry for hash %x: %s", hashedKey, cause)
+	}
 }
 
 func (s *cacheShard) set(key string, hashedKey uint64, entry []byte) error {
@@ -222,9 +275,28 @@ func (s *cacheShard) append(key string, hashedKey uint64, entry []byte) error {
 		return err
 	}
 
-	currentTimestamp := uint64(s.clock.Epoch())
+	// The entry matched the key, so it decoded successfully (compareKeyFromEntry
+	// parses it); re-decode to read the value for concatenation. It may use the
+	// legacy format, and re-encoding writes the merged result in the current
+	// format. Parsed values are independent copies, so concatenation never
+	// aliases queue memory.
+	parsed, perr := parseEntry(wrappedEntry)
+	if perr != nil {
+		// Defensive: getValidWrapEntry already validated the payload, so this
+		// branch should be unreachable; quarantine instead of panicking.
+		s.quarantineWithoutLock(hashedKey)
+		s.logCorruptEntry(hashedKey, perr)
+		err = s.addNewWithoutLock(key, hashedKey, entry)
+		s.lock.Unlock()
+		return err
+	}
 
-	w := appendToWrappedEntry(currentTimestamp, wrappedEntry, entry, &s.entryBuffer)
+	merged := make([]byte, 0, len(parsed.value)+len(entry))
+	merged = append(merged, parsed.value...)
+	merged = append(merged, entry...)
+
+	currentTimestamp := uint64(s.clock.Epoch())
+	w := wrapEntry(currentTimestamp, hashedKey, key, merged, &s.entryBuffer)
 
 	err = s.setWrappedEntryWithoutLock(currentTimestamp, w, hashedKey)
 	s.lock.Unlock()
@@ -285,19 +357,24 @@ func (s *cacheShard) del(hashedKey uint64) error {
 }
 
 func (s *cacheShard) onEvict(oldestEntry []byte, currentTimestamp uint64, evict func(reason RemoveReason) error) bool {
-	if s.isExpired(oldestEntry, currentTimestamp) {
+	entryTimestamp, ok := readTimestampFromEntry(oldestEntry)
+	if !ok {
+		// Corrupt payload: leave it in place; quarantine handles indexed
+		// entries on read and the queue eventually reclaims the bytes.
+		return false
+	}
+	if s.isExpired(entryTimestamp, currentTimestamp) {
 		evict(Expired)
 		return true
 	}
 	return false
 }
 
-func (s *cacheShard) isExpired(oldestEntry []byte, currentTimestamp uint64) bool {
-	oldestTimestamp := readTimestampFromEntry(oldestEntry)
-	if currentTimestamp <= oldestTimestamp { // if currentTimestamp < oldestTimestamp, the result will out of uint64 limits;
+func (s *cacheShard) isExpired(entryTimestamp uint64, currentTimestamp uint64) bool {
+	if currentTimestamp <= entryTimestamp { // if currentTimestamp < oldestTimestamp, the result will out of uint64 limits;
 		return false
 	}
-	return currentTimestamp-oldestTimestamp >= s.lifeWindow
+	return currentTimestamp-entryTimestamp >= s.lifeWindow
 }
 
 func (s *cacheShard) cleanUp(currentTimestamp uint64) {
@@ -315,10 +392,13 @@ func (s *cacheShard) cleanUp(currentTimestamp uint64) {
 func (s *cacheShard) getEntry(hashedKey uint64) ([]byte, error) {
 	s.lock.RLock()
 
-	entry, err := s.getWrappedEntry(hashedKey)
+	entry, _, err := s.getWrappedEntry(hashedKey)
 	// copy entry
-	newEntry := make([]byte, len(entry))
-	copy(newEntry, entry)
+	var newEntry []byte
+	if err == nil {
+		newEntry = make([]byte, len(entry))
+		copy(newEntry, entry)
+	}
 
 	s.lock.RUnlock()
 
@@ -343,7 +423,8 @@ func (s *cacheShard) removeOldestEntry(reason RemoveReason) error {
 	if err == nil {
 		hash := readHashFromEntry(oldest)
 		if hash == 0 {
-			// entry has been explicitly deleted with resetHashFromEntry, ignore
+			// entry has been explicitly deleted with resetHashFromEntry,
+			// or its header is corrupt and cannot identify an index: ignore
 			return nil
 		}
 		delete(s.hashmap, hash)
